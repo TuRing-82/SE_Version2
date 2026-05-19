@@ -26,6 +26,8 @@ data class AlarmConfig(
     val ringtoneSource: String = "DEVICE_DEFAULT",
     val ringtoneUri: String = "",
     val appRingtone: String = "wake_gradual_rise",
+    val customClipStartMs: Long = 0L,
+    val customClipDurationMs: Long = 0L,
     val snoozeMinutes: Int = 5,
     val snoozeRepeatCount: Int = 3
 )
@@ -75,6 +77,8 @@ fun WakeAlarm.toJson(): JSONObject = JSONObject()
             .put("ringtoneSource", config.ringtoneSource)
             .put("ringtoneUri", config.ringtoneUri)
             .put("appRingtone", config.appRingtone)
+            .put("customClipStartMs", config.customClipStartMs)
+            .put("customClipDurationMs", config.customClipDurationMs)
             .put("snoozeMinutes", config.snoozeMinutes)
             .put("snoozeRepeatCount", config.snoozeRepeatCount)
     )
@@ -107,6 +111,8 @@ fun alarmFromJson(json: JSONObject): WakeAlarm {
             ringtoneSource = configJson.optString("ringtoneSource", "DEVICE_DEFAULT"),
             ringtoneUri = configJson.optString("ringtoneUri", ""),
             appRingtone = configJson.optString("appRingtone", "wake_gradual_rise"),
+            customClipStartMs = configJson.optLong("customClipStartMs", 0L).coerceAtLeast(0L),
+            customClipDurationMs = configJson.optLong("customClipDurationMs", 0L).coerceAtLeast(0L),
             snoozeMinutes = configJson.optInt("snoozeMinutes", 5).coerceAtLeast(1),
             snoozeRepeatCount = configJson.optInt("snoozeRepeatCount", 3).coerceAtLeast(0)
         )

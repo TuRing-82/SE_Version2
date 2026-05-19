@@ -13,8 +13,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.media.AudioAttributes
-import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.media.RingtoneManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -42,12 +41,14 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import kotlin.math.ceil
+import kotlin.math.max
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -66,7 +67,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var triggeredAlarm: WakeAlarm? = null
     private var triggeredSnoozeCount = 0
     private var currentTab = Tab.ALARM
-    private var alarmPlayer: MediaPlayer? = null
     private var stepsTaken = 0
     private var stepCounterBaseline: Float? = null
     private var stepSensorActive = false
@@ -95,6 +95,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var nextCycleLabelView: TextView? = null
     private var nextCycleRepeatView: TextView? = null
     private var alarmCountView: TextView? = null
+    private lateinit var alarmAudioPlayer: AlarmAudioPlayer
+    private lateinit var previewAudioPlayer: AlarmAudioPlayer
+    private var activeRecorder: MediaRecorder? = null
+    private var activeRecordingPath: String? = null
+    private var activeRecordingAlarmId: String? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val screenTicker = object : Runnable {
@@ -126,18 +131,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         }
     }
-    private val alarmAudioWatchdog = object : Runnable {
-        override fun run() {
-            if (triggeredAlarm == null) return
-            val player = alarmPlayer
-            val isPlaying = runCatching { player?.isPlaying == true }.getOrDefault(false)
-            if (!isPlaying) {
-                runCatching { player?.start() }
-            }
-            handler.postDelayed(this, 2000)
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -145,6 +138,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         repository = AlarmRepository(this)
         scheduler = AlarmScheduler(this)
         wrappedStore = WakeWrappedStore(this)
+        alarmAudioPlayer = AlarmAudioPlayer(this)
+        previewAudioPlayer = AlarmAudioPlayer(this)
         sensorManager = getSystemService(SensorManager::class.java)
         vibrator = getSystemService(Vibrator::class.java)
         requestNotificationPermissionIfNeeded()
@@ -193,6 +188,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         handler.removeCallbacks(stopwatchTicker)
         if (triggeredAlarm?.type == AlarmType.MOTION) {
             sensorManager.unregisterListener(this)
+        }
+        if (triggeredAlarm == null) {
+            previewAudioPlayer.stop()
+        }
+        if (activeRecorder != null) {
+            finishRecording(discard = false, returnToEditor = false)
         }
     }
 
@@ -582,6 +583,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun showAlarmEditor() {
+        previewAudioPlayer.stop()
         val initialAlarm = editAlarm ?: return showAlarmHome()
         fun currentDraft(): WakeAlarm = editAlarm ?: initialAlarm
         var repeat = currentDraft().repeatDays.toMutableSet()
@@ -723,9 +725,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun showRingtoneEditor(alarm: WakeAlarm) {
-        val draft = editAlarm ?: alarm
+        editAlarm = alarm
+        val draft = alarm
         showStandaloneDark {
-            addView(topActionRow("Ringtone", "Back", { showAlarmEditorWith(draft) }))
+            addView(topActionRow("Ringtone", "Back", {
+                previewAudioPlayer.stop()
+                showAlarmEditorWith(draft)
+            }))
             addView(label("Choose a device alarm tone or one of the built-in wake-up melodies.", 14, TEXT_MUTED))
             addView(space(22))
             addView(settingsCard {
@@ -734,6 +740,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 })
                 addView(divider())
                 addView(clickRow("Select from device", deviceRingtoneName(draft), ::openDeviceRingtonePicker))
+                addView(divider())
+                addView(clickRow("Record a clip", recordedClipSummary(draft)) {
+                    showRecordedClipEditor(draft)
+                })
             })
             addView(space(16))
             addView(label("Wake-up melodies", 13, SAND, bold = true))
@@ -761,6 +771,89 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, currentUri)
         }
         startActivityForResult(intent, REQUEST_RINGTONE_PICKER)
+    }
+
+    private fun showRecordedClipEditor(alarm: WakeAlarm, error: String? = null) {
+        editAlarm = alarm
+        val clipPath = when {
+            activeRecordingAlarmId == alarm.id && !activeRecordingPath.isNullOrBlank() -> activeRecordingPath.orEmpty()
+            alarm.config.ringtoneSource == RINGTONE_RECORDED -> alarm.config.ringtoneUri
+            else -> ""
+        }
+        val durationMs = recordedClipDurationMs(this, clipPath)
+        val totalSeconds = max(1, ceil(durationMs / 1000.0).toInt())
+        val initialStart = (alarm.config.customClipStartMs / 1000L).toInt().coerceIn(0, max(0, totalSeconds - 1))
+        val initialLength = if (durationMs > 0L) {
+            ((alarm.config.customClipDurationMs.takeIf { it > 0L } ?: min(durationMs, 15_000L)) / 1000L).toInt()
+                .coerceIn(1, totalSeconds)
+        } else {
+            5
+        }
+        val startPicker = numberPicker(initialStart, 0, max(0, totalSeconds - 1)) { }
+        val lengthPicker = numberPicker(initialLength, 1, totalSeconds) { }
+        val isRecording = activeRecorder != null && activeRecordingAlarmId == alarm.id
+
+        showStandaloneDark {
+            addView(topActionRow("Recorded clip", "Back", {
+                previewAudioPlayer.stop()
+                showRingtoneEditor(alarm)
+            }))
+            addView(label("Record a sound, trim the best part, and use it as your alarm loop.", 14, TEXT_MUTED))
+            addView(space(22))
+            addView(settingsCard {
+                addView(clickRow("Clip status", when {
+                    isRecording -> "Recording in progress..."
+                    clipPath.isBlank() -> "No recording yet"
+                    else -> "Ready - ${totalSeconds}s captured"
+                }) {
+                    Unit
+                })
+            })
+            addView(space(12))
+            addView(fullButton(if (isRecording) "Stop Recording" else if (clipPath.isBlank()) "Start Recording" else "Record Again", if (isRecording) DANGER else COPPER) {
+                if (isRecording) {
+                    finishRecording(discard = false, returnToEditor = true)
+                } else {
+                    startRecordingForAlarm(alarm)
+                }
+            })
+            if (clipPath.isNotBlank() && !isRecording) {
+                addView(space(18))
+                addView(label("Trim the loop", 13, SAND, bold = true))
+                addView(space(8))
+                addView(horizontal {
+                    addView(timerPickerColumn("Start", startPicker), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(timerPickerColumn("Length", lengthPicker), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                })
+                addView(space(10))
+                addView(label("The selected snippet will loop while the alarm is ringing.", 13, TEXT_MUTED, gravity = Gravity.CENTER))
+                addView(space(12))
+                addView(fullButton("Preview Clip", CARD) {
+                    val clipConfig = alarm.config.copy(
+                        ringtoneSource = RINGTONE_RECORDED,
+                        ringtoneUri = clipPath,
+                        customClipStartMs = startPicker.value * 1000L,
+                        customClipDurationMs = clipLengthMs(startPicker.value, lengthPicker.value, totalSeconds)
+                    )
+                    previewAudioPlayer.play(clipConfig)
+                })
+            }
+            error?.let {
+                addView(space(10))
+                addView(label(it, 13, DANGER, gravity = Gravity.CENTER))
+            }
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(fullButton("Use This Clip", COPPER, enabled = clipPath.isNotBlank() && !isRecording) {
+                previewAudioPlayer.stop()
+                val clipConfig = alarm.config.copy(
+                    ringtoneSource = RINGTONE_RECORDED,
+                    ringtoneUri = clipPath,
+                    customClipStartMs = startPicker.value * 1000L,
+                    customClipDurationMs = clipLengthMs(startPicker.value, lengthPicker.value, totalSeconds)
+                )
+                showRingtoneEditor(alarm.copy(config = clipConfig))
+            })
+        }
     }
     private fun showStepLimitEditor(alarm: WakeAlarm, error: String? = null) {
         val stepInput = EditText(this).apply {
@@ -1051,48 +1144,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun playAlarmSound() {
-        stopAlarmAudio()
-        val alarm = triggeredAlarm
-        alarmPlayer = if (alarm?.config?.ringtoneSource == RINGTONE_APP) {
-            MediaPlayer.create(this, appRingtoneRes(alarm.config.appRingtone))
-        } else {
-            val uri = alarm?.config?.ringtoneUri
-                ?.takeIf { alarm.config.ringtoneSource == RINGTONE_DEVICE_PICKED && it.isNotBlank() }
-                ?.let { Uri.parse(it) }
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            mediaPlayerFromUri(uri) ?: MediaPlayer.create(this, R.raw.wake_gradual_rise)
-        }?.apply {
-            isLooping = true
-            setOnCompletionListener {
-                if (triggeredAlarm != null) runCatching { seekTo(0); start() }
-            }
-            start()
-        }
-        handler.postDelayed(alarmAudioWatchdog, 2000)
+        previewAudioPlayer.stop()
+        alarmAudioPlayer.play(triggeredAlarm?.config ?: AlarmConfig())
     }
 
     private fun stopAlarmAudio() {
-        handler.removeCallbacks(alarmAudioWatchdog)
-        alarmPlayer?.stop()
-        alarmPlayer?.release()
-        alarmPlayer = null
-    }
-
-    private fun mediaPlayerFromUri(uri: Uri?): MediaPlayer? {
-        if (uri == null) return null
-        return runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(this@MainActivity, uri)
-                prepare()
-            }
-        }.getOrNull()
+        alarmAudioPlayer.stop()
     }
 
     private fun startAlarmVibration() {
@@ -1193,6 +1250,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun requestRecordAudioPermissionIfNeeded(): Boolean {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+        }
+        return granted
+    }
+
     private fun requestWifiLocationPermissionIfNeeded(): Boolean {
         val granted = ContextCompat.checkSelfPermission(
             this,
@@ -1202,6 +1270,76 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQUEST_WIFI_LOCATION)
         }
         return granted
+    }
+
+    private fun startRecordingForAlarm(alarm: WakeAlarm) {
+        if (!requestRecordAudioPermissionIfNeeded()) return
+        previewAudioPlayer.stop()
+        finishRecording(discard = true, returnToEditor = false)
+        val outputFile = File(recordedClipsDir(), "clip-${alarm.id}-${System.currentTimeMillis()}.m4a")
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else MediaRecorder()
+        runCatching {
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(128_000)
+                setAudioSamplingRate(44_100)
+                setOutputFile(outputFile.absolutePath)
+                prepare()
+                start()
+            }
+            activeRecorder = recorder
+            activeRecordingPath = outputFile.absolutePath
+            activeRecordingAlarmId = alarm.id
+            showRecordedClipEditor(alarm.copy(config = alarm.config.copy(ringtoneSource = RINGTONE_RECORDED, ringtoneUri = outputFile.absolutePath)))
+        }.onFailure {
+            runCatching { recorder.release() }
+            activeRecorder = null
+            activeRecordingPath = null
+            activeRecordingAlarmId = null
+            showRecordedClipEditor(alarm, "Could not start recording on this phone.")
+        }
+    }
+
+    private fun finishRecording(discard: Boolean, returnToEditor: Boolean) {
+        val recorder = activeRecorder ?: return
+        val clipPath = activeRecordingPath.orEmpty()
+        val alarmId = activeRecordingAlarmId
+        runCatching { recorder.stop() }
+        runCatching { recorder.release() }
+        activeRecorder = null
+        activeRecordingPath = null
+        activeRecordingAlarmId = null
+
+        if (discard && clipPath.isNotBlank()) {
+            runCatching { File(clipPath).delete() }
+            return
+        }
+
+        if (returnToEditor && alarmId != null) {
+            val draft = editAlarm?.takeIf { it.id == alarmId } ?: return
+            val durationMs = recordedClipDurationMs(this, clipPath)
+            val clipDuration = min(durationMs, 15_000L).coerceAtLeast(1_000L)
+            showRecordedClipEditor(
+                draft.copy(
+                    config = draft.config.copy(
+                        ringtoneSource = RINGTONE_RECORDED,
+                        ringtoneUri = clipPath,
+                        customClipStartMs = 0L,
+                        customClipDurationMs = clipDuration
+                    )
+                )
+            )
+        }
+    }
+
+    private fun recordedClipsDir(): File =
+        File(filesDir, "recorded_clips").apply { mkdirs() }
+
+    private fun clipLengthMs(startSeconds: Int, chosenLengthSeconds: Int, totalSeconds: Int): Long {
+        val remainingSeconds = (totalSeconds - startSeconds).coerceAtLeast(1)
+        return min(chosenLengthSeconds, remainingSeconds) * 1000L
     }
 
     private fun showShell(
@@ -1525,8 +1663,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun ringtoneSummary(alarm: WakeAlarm): String = when (alarm.config.ringtoneSource) {
         RINGTONE_APP -> appRingtoneOptions().firstOrNull { it.id == alarm.config.appRingtone }?.title ?: "Wake melody"
+        RINGTONE_RECORDED -> recordedClipSummary(alarm)
         RINGTONE_DEVICE_PICKED -> deviceRingtoneName(alarm)
         else -> "Device default"
+    }
+
+    private fun recordedClipSummary(alarm: WakeAlarm): String {
+        val path = alarm.config.ringtoneUri
+        if (path.isBlank()) return "Record a sound inside the app"
+        val durationSeconds = (alarm.config.customClipDurationMs / 1000L).coerceAtLeast(1L)
+        return "Custom clip - ${durationSeconds}s loop"
     }
 
     private fun deviceRingtoneName(alarm: WakeAlarm): String {
@@ -1977,9 +2123,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val REQUEST_ACTIVITY_RECOGNITION = 1002
         private const val REQUEST_RINGTONE_PICKER = 1003
         private const val REQUEST_WIFI_LOCATION = 1004
-        private const val RINGTONE_DEVICE_DEFAULT = "DEVICE_DEFAULT"
-        private const val RINGTONE_DEVICE_PICKED = "DEVICE_PICKED"
-        private const val RINGTONE_APP = "APP"
+        private const val REQUEST_RECORD_AUDIO = 1005
         private const val BG = 0xFF11141B.toInt()
         private const val DARK_CARD = 0xFF141A24.toInt()
         private const val CARD = 0xFF222834.toInt()

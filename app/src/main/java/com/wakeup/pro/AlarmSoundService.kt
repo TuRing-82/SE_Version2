@@ -7,17 +7,19 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 
 class AlarmSoundService : Service() {
-    private var alarmPlayer: MediaPlayer? = null
+    private lateinit var alarmAudioPlayer: AlarmAudioPlayer
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        alarmAudioPlayer = AlarmAudioPlayer(this)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -34,50 +36,13 @@ class AlarmSoundService : Service() {
         }
 
         startForeground(NOTIFICATION_ID, ringingNotification(alarm, snoozeCount))
-        playAlarmSound(alarm)
+        alarmAudioPlayer.play(alarm.config)
         return START_STICKY
     }
 
     override fun onDestroy() {
-        stopAlarmAudio()
+        alarmAudioPlayer.stop()
         super.onDestroy()
-    }
-
-    private fun playAlarmSound(alarm: WakeAlarm) {
-        stopAlarmAudio()
-        alarmPlayer = if (alarm.config.ringtoneSource == RINGTONE_APP) {
-            MediaPlayer.create(this, appRingtoneRes(alarm.config.appRingtone))
-        } else {
-            val uri = alarm.config.ringtoneUri
-                .takeIf { alarm.config.ringtoneSource == RINGTONE_DEVICE_PICKED && it.isNotBlank() }
-                ?.let { Uri.parse(it) }
-                ?: android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
-                ?: android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
-            mediaPlayerFromUri(uri) ?: MediaPlayer.create(this, R.raw.wake_gradual_rise)
-        }?.apply {
-            isLooping = true
-            setOnCompletionListener {
-                runCatching { seekTo(0); start() }
-            }
-            start()
-        }
-    }
-
-    private fun stopAlarmAudio() {
-        alarmPlayer?.stop()
-        alarmPlayer?.release()
-        alarmPlayer = null
-    }
-
-    private fun mediaPlayerFromUri(uri: Uri?): MediaPlayer? {
-        if (uri == null) return null
-        return runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(alarmAudioAttributes())
-                setDataSource(this@AlarmSoundService, uri)
-                prepare()
-            }
-        }.getOrNull()
     }
 
     private fun ringingNotification(alarm: WakeAlarm, snoozeCount: Int): Notification {
@@ -122,8 +87,6 @@ class AlarmSoundService : Service() {
         private const val CHANNEL_ID = "wake_up_pro_alarm_audio"
         private const val NOTIFICATION_ID = 7001
         private const val SERVICE_NOTIFICATION_OFFSET = 70_000
-        private const val RINGTONE_DEVICE_PICKED = "DEVICE_PICKED"
-        private const val RINGTONE_APP = "APP"
 
         fun start(context: Context, alarmId: String, snoozeCount: Int) {
             val intent = Intent(context, AlarmSoundService::class.java)
@@ -139,20 +102,6 @@ class AlarmSoundService : Service() {
 
         fun stop(context: Context) {
             context.startService(Intent(context, AlarmSoundService::class.java).setAction(ACTION_STOP))
-        }
-
-        fun alarmAudioAttributes(): AudioAttributes =
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-
-        fun appRingtoneRes(id: String): Int = when (id) {
-            "wake_morning_chime" -> R.raw.wake_morning_chime
-            "wake_bright_pulse" -> R.raw.wake_bright_pulse
-            "wake_gentle_ascend" -> R.raw.wake_gentle_ascend
-            "wake_focus_bells" -> R.raw.wake_focus_bells
-            else -> R.raw.wake_gradual_rise
         }
     }
 }
