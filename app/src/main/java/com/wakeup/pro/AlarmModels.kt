@@ -25,11 +25,20 @@ data class AlarmConfig(
     val vibrate: Boolean = true,
     val ringtoneSource: String = "DEVICE_DEFAULT",
     val ringtoneUri: String = "",
+    val recordedClipId: String = "",
     val appRingtone: String = "wake_gradual_rise",
     val customClipStartMs: Long = 0L,
     val customClipDurationMs: Long = 0L,
     val snoozeMinutes: Int = 5,
     val snoozeRepeatCount: Int = 3
+)
+
+data class RecordedClip(
+    val id: String,
+    val name: String,
+    val filePath: String,
+    val durationMs: Long,
+    val createdAt: Long
 )
 
 data class WakeAlarm(
@@ -76,6 +85,7 @@ fun WakeAlarm.toJson(): JSONObject = JSONObject()
             .put("vibrate", config.vibrate)
             .put("ringtoneSource", config.ringtoneSource)
             .put("ringtoneUri", config.ringtoneUri)
+            .put("recordedClipId", config.recordedClipId)
             .put("appRingtone", config.appRingtone)
             .put("customClipStartMs", config.customClipStartMs)
             .put("customClipDurationMs", config.customClipDurationMs)
@@ -110,6 +120,7 @@ fun alarmFromJson(json: JSONObject): WakeAlarm {
             vibrate = configJson.optBoolean("vibrate", true),
             ringtoneSource = configJson.optString("ringtoneSource", "DEVICE_DEFAULT"),
             ringtoneUri = configJson.optString("ringtoneUri", ""),
+            recordedClipId = configJson.optString("recordedClipId", ""),
             appRingtone = configJson.optString("appRingtone", "wake_gradual_rise"),
             customClipStartMs = configJson.optLong("customClipStartMs", 0L).coerceAtLeast(0L),
             customClipDurationMs = configJson.optLong("customClipDurationMs", 0L).coerceAtLeast(0L),
@@ -118,6 +129,22 @@ fun alarmFromJson(json: JSONObject): WakeAlarm {
         )
     )
 }
+
+fun RecordedClip.toJson(): JSONObject = JSONObject()
+    .put("id", id)
+    .put("name", name)
+    .put("filePath", filePath)
+    .put("durationMs", durationMs)
+    .put("createdAt", createdAt)
+
+fun recordedClipFromJson(json: JSONObject): RecordedClip =
+    RecordedClip(
+        id = json.getString("id"),
+        name = json.optString("name", "Saved clip"),
+        filePath = json.optString("filePath", ""),
+        durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
+        createdAt = json.optLong("createdAt", 0L)
+    )
 
 inline fun <reified T : Enum<T>> enumValue(raw: String, fallback: T): T =
     runCatching { enumValueOf<T>(raw) }.getOrDefault(fallback)
